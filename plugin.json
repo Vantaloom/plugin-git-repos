@@ -1,0 +1,14 @@
+{
+  "id": "builtin.git-repos",
+  "name": "Git 仓库",
+  "version": "3.0.2",
+  "category": "builtin",
+  "locked": false,
+  "defaultEnabled": true,
+  "routes": [
+    "/vantaloom.plugins.git_repos.v1.GitReposService/"
+  ],
+  "provides": [
+    "gitRepos"
+  ]
+}

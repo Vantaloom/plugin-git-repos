@@ -978,10 +978,12 @@ mod tests {
         run_git("git", &repo_str, &["commit", "-m", "init commit"]).unwrap();
         fs::write(tmp.join("untracked.txt"), "a\nb\n").unwrap();
 
+        let data_tmp = std::env::temp_dir().join(format!("vtl-git-data-{}", now_unix_ms()));
+        let _ = fs::remove_dir_all(&data_tmp);
         let env = PluginEnv {
             plugin_id: PLUGIN_ID.to_string(),
             node_id: "local".to_string(),
-            data_dir: tmp.join("data").to_string_lossy().to_string(),
+            data_dir: data_tmp.to_string_lossy().to_string(),
             kernel_url: String::new(),
             internal_token: String::new(),
         };

@@ -167,7 +167,9 @@ pub fn git_command(git_bin: &str) -> Command {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
-    cmd.env("GIT_OPTIONAL_LOCKS", "0").env("LC_ALL", "C");
+    cmd.stdin(Stdio::null())
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("LC_ALL", "C");
     cmd
 }
 

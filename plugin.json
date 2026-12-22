@@ -2,7 +2,16 @@
   "id": "builtin.git-repos",
   "name": "Git 仓库",
   "version": "3.2.0",
-  "category": "builtin",
+  "api": "1.1",
+  "publisher": "Vantaloom",
+  "official": true,
+  "category": "workspace",
+  "summary": "找仓库，看改动、提交和分支",
+  "description": "查找机器上的 Git 仓库，读取工作区改动、提交记录、差异和分支。只读，不会改动仓库。需要机器上装有 Git。",
+  "permissions": [
+    "filesystem",
+    "process"
+  ],
   "locked": false,
   "defaultEnabled": true,
   "routes": [

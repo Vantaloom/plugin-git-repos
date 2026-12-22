@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"connectrpc.com/connect"
 
@@ -22,9 +24,12 @@ import (
 )
 
 const (
-	maxScanDepth = 3
-	maxScanRepos = 64
-	scanTimeout  = 3 * time.Second
+	maxScanDepth   = 3
+	maxScanRepos   = 64
+	maxScanWorkers = 16
+
+	// gitTimeout only stops a git that hangs. Reading a large repository from a cold disk can take tens of seconds.
+	gitTimeout = 2 * time.Minute
 )
 
 var skippedScanDirs = map[string]bool{
@@ -170,7 +175,7 @@ func checkGitInstalled(_ context.Context, gitBin string) bool {
 }
 
 func runGit(ctx context.Context, gitBin string, repoDir string, args ...string) ([]byte, error) {
-	cCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	cCtx, cancel := context.WithTimeout(ctx, gitTimeout)
 	defer cancel()
 
 	var stdout, stderr bytes.Buffer
@@ -195,55 +200,22 @@ func runGit(ctx context.Context, gitBin string, repoDir string, args ...string) 
 		}
 		return nil, &gitExecError{args: args, stderr: strings.TrimSpace(stderr.String()), cause: err}
 	}
-	return stdout.Bytes(), nil
+	return validUTF8(stdout.Bytes()), nil
 }
 
-func hasDotGitMarker(dir string) bool {
-	_, err := os.Lstat(filepath.Join(dir, ".git"))
-	return err == nil
-}
-
-// resolveDotGitConfigPath resolves `<repoDir>/.git/config` in pure Go (supporting worktree/submodule `.git` files).
-func resolveDotGitConfigPath(repoDir string) string {
-	dotGit := filepath.Join(repoDir, ".git")
-	st, err := os.Lstat(dotGit)
-	if err != nil {
-		return ""
+// validUTF8 replaces bytes that are not UTF-8, such as a GBK source file in a diff: protobuf strings cannot carry them.
+// Each byte is replaced on its own, so that a changed line does not end up looking the same as before.
+func validUTF8(b []byte) []byte {
+	if utf8.Valid(b) {
+		return b
 	}
-	gitDir := dotGit
-	if !st.IsDir() {
-		raw, rErr := os.ReadFile(dotGit)
-		if rErr != nil {
-			return ""
-		}
-		line := strings.TrimSpace(string(raw))
-		after, ok := strings.CutPrefix(line, "gitdir:")
-		if !ok {
-			return ""
-		}
-		gd := strings.TrimSpace(after)
-		if !filepath.IsAbs(gd) {
-			gd = filepath.Join(repoDir, filepath.FromSlash(gd))
-		}
-		gitDir = filepath.Clean(gd)
-		if commonRaw, cErr := os.ReadFile(filepath.Join(gitDir, "commondir")); cErr == nil {
-			cd := strings.TrimSpace(string(commonRaw))
-			if cd != "" {
-				if !filepath.IsAbs(cd) {
-					cd = filepath.Join(gitDir, filepath.FromSlash(cd))
-				}
-				gitDir = filepath.Clean(cd)
-			}
-		}
-	}
-	return filepath.Join(gitDir, "config")
+	return bytes.Map(func(r rune) rune { return r }, b)
 }
 
 // readOriginRemoteFast parses `[remote "origin"] url = ...` directly from `.git/config` in ~20µs (zero subprocesses!).
 func readOriginRemoteFast(ctx context.Context, gitBin string, repoDir string) *gitv1.GitRemoteInfo {
-	cfgPath := resolveDotGitConfigPath(repoDir)
-	if cfgPath != "" {
-		if raw, err := os.ReadFile(cfgPath); err == nil {
+	if _, commonDir, ok := resolveGitDirsPureGo(repoDir); ok {
+		if raw, err := os.ReadFile(filepath.Join(commonDir, "config")); err == nil {
 			inOrigin := false
 			hasInclude := false
 			for _, line := range strings.Split(string(raw), "\n") {
@@ -307,159 +279,156 @@ func loadRepoRootIgnoredDirs(repoDir string) map[string]bool {
 	return out
 }
 
-// scanFoldersDepth3 scans each input folder (and nested repos up to depth 3) concurrently within a 3s budget.
-func scanFoldersDepth3(ctx context.Context, gitBin string, folders []*gitv1.GitFolderInput) (repos []*gitv1.GitRepoItem, plainFolders []string) {
-	sCtx, cancel := context.WithTimeout(ctx, scanTimeout)
-	defer cancel()
+// foundRepo is one repository below a scanned folder, by its path and its slash path relative to that folder.
+type foundRepo struct{ path, relative string }
 
-	type folderResult struct {
-		order int
-		name  string
-		repos []*gitv1.GitRepoItem
+// walkRepos lists the repositories in root and up to maxScanDepth levels below it. workers holds the extra goroutines
+// all folders of a scan may use together. When they are taken, a folder is read by the goroutine that found it.
+func walkRepos(ctx context.Context, root string, workers chan struct{}) []foundRepo {
+	var (
+		wg    sync.WaitGroup
+		mu    sync.Mutex
+		found []foundRepo
+	)
+	var visit func(dir, relative string, depth int, ignores map[string]bool)
+	visit = func(dir, relative string, depth int, ignores map[string]bool) {
+		if ctx.Err() != nil {
+			return
+		}
+		var entries []os.DirEntry
+		isRepo := false
+		if depth < maxScanDepth {
+			// A folder that cannot be read (no permission, removed meanwhile) has nothing to show.
+			entries, _ = os.ReadDir(dir)
+			isRepo = slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.Name() == ".git" })
+		} else {
+			isRepo = fileOrDirExists(filepath.Join(dir, ".git"))
+		}
+		if isRepo {
+			mu.Lock()
+			found = append(found, foundRepo{path: dir, relative: relative})
+			mu.Unlock()
+			if own := loadRepoRootIgnoredDirs(dir); len(own) > 0 {
+				ignores = maps.Clone(ignores)
+				if ignores == nil {
+					ignores = own
+				} else {
+					maps.Copy(ignores, own)
+				}
+			}
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if !e.IsDir() || skippedScanDirs[name] { // links, Windows junctions included, are not IsDir
+				continue
+			}
+			next := name
+			if relative != "" {
+				next = relative + "/" + name
+			}
+			if ignores[name] || ignores[next] {
+				continue
+			}
+			child := filepath.Join(dir, name)
+			select {
+			case workers <- struct{}{}:
+				wg.Go(func() {
+					defer func() { <-workers }()
+					visit(child, next, depth+1, ignores)
+				})
+			default:
+				visit(child, next, depth+1, ignores)
+			}
+		}
 	}
+	visit(root, "", 0, nil)
+	wg.Wait()
+	slices.SortFunc(found, func(a, b foundRepo) int { return strings.Compare(a.relative, b.relative) })
+	return found
+}
 
-	results := make([]folderResult, len(folders))
+// enclosingRepo returns the work tree dir lies in, "" when there is none.
+func enclosingRepo(ctx context.Context, gitBin, dir string) string {
+	if noEnclosingRepo(dir) {
+		return ""
+	}
+	out, err := runGit(ctx, gitBin, dir, "rev-parse", "--show-toplevel")
+	if err != nil || len(bytes.TrimSpace(out)) == 0 {
+		return ""
+	}
+	return filepath.Clean(strings.TrimSpace(string(out)))
+}
+
+// noEnclosingRepo spares starting git for a folder that is plainly not part of a repository. Once a link is involved,
+// the parents git looks at are not the ones in the path, and only git can tell.
+func noEnclosingRepo(dir string) bool {
+	for {
+		if st, err := os.Lstat(dir); err != nil || !st.IsDir() || fileOrDirExists(filepath.Join(dir, ".git")) {
+			return false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return true
+		}
+		dir = parent
+	}
+}
+
+// scanFolders lists the repositories in each folder, and the names of the folders without any. It always reads the disk:
+// telling whether a remembered result still holds means checking every folder again, which takes longer than scanning.
+func scanFolders(ctx context.Context, gitBin string, folders []*gitv1.GitFolderInput) (repos []*gitv1.GitRepoItem, plainFolders []string) {
+	workers := make(chan struct{}, maxScanWorkers)
+	perFolder := make([][]foundRepo, len(folders))
+	labels := make([]string, len(folders))
 	var wg sync.WaitGroup
-	var totalFound int
-	var mu sync.Mutex
-
-	for idx, f := range folders {
-		wg.Add(1)
-		go func(i int, inp *gitv1.GitFolderInput) {
-			defer wg.Done()
-			absRoot, err := filepath.Abs(strings.TrimSpace(inp.Path))
-			folderLabel := inp.Name
-			if folderLabel == "" {
-				folderLabel = filepath.Base(absRoot)
-			}
-			if err != nil {
-				results[i] = folderResult{order: i, name: folderLabel}
+	for i, folder := range folders {
+		root, err := filepath.Abs(strings.TrimSpace(folder.Path))
+		if labels[i] = folder.Name; labels[i] == "" {
+			labels[i] = filepath.Base(root)
+		}
+		if err != nil {
+			continue
+		}
+		wg.Go(func() {
+			if st, err := os.Stat(root); err != nil || !st.IsDir() {
 				return
 			}
-			st, err := os.Stat(absRoot)
-			if err != nil || !st.IsDir() {
-				results[i] = folderResult{order: i, name: folderLabel}
-				return
-			}
-
-			var localRepos []*gitv1.GitRepoItem
-			var walk func(curAbs string, relSlash string, depth int, repoIgnores map[string]bool)
-			walk = func(curAbs string, relSlash string, depth int, repoIgnores map[string]bool) {
-				if sCtx.Err() != nil {
-					return
-				}
-				mu.Lock()
-				overCap := totalFound >= maxScanRepos
-				mu.Unlock()
-				if overCap {
-					return
-				}
-
-				if hasDotGitMarker(curAbs) {
-					if ignores := loadRepoRootIgnoredDirs(curAbs); len(ignores) > 0 {
-						merged := make(map[string]bool, len(repoIgnores)+len(ignores))
-						for k, v := range repoIgnores {
-							merged[k] = v
-						}
-						for k, v := range ignores {
-							merged[k] = v
-						}
-						repoIgnores = merged
-					}
-					mu.Lock()
-					if totalFound < maxScanRepos {
-						totalFound++
-						mu.Unlock()
-
-						remote := readOriginRemoteFast(sCtx, gitBin, curAbs)
-						wsRoot := ""
-						if relSlash == "" {
-							wsRoot = inp.WorkspaceRootId
-						}
-						localRepos = append(localRepos, &gitv1.GitRepoItem{
-							Id:            makeRepoID(curAbs),
-							Name:          filepath.Base(curAbs),
-							Path:          curAbs,
-							Folder:        folderLabel,
-							Relative:      relSlash,
-							Remote:        remote,
-							WorkspaceRoot: wsRoot,
-						})
-					} else {
-						mu.Unlock()
-						return
-					}
-				}
-
-				if depth >= maxScanDepth {
-					return
-				}
-
-				entries, rErr := os.ReadDir(curAbs)
-				if rErr != nil {
-					return
-				}
-				for _, e := range entries {
-					if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
-						continue
-					}
-					name := e.Name()
-					if skippedScanDirs[name] {
-						continue
-					}
-					nextRel := name
-					if relSlash != "" {
-						nextRel = relSlash + "/" + name
-					}
-					if repoIgnores != nil && (repoIgnores[name] || repoIgnores[nextRel]) {
-						continue
-					}
-					walk(filepath.Join(curAbs, name), nextRel, depth+1, repoIgnores)
+			perFolder[i] = walkRepos(ctx, root, workers)
+			if len(perFolder[i]) == 0 {
+				if top := enclosingRepo(ctx, gitBin, root); top != "" {
+					perFolder[i] = []foundRepo{{path: top}}
 				}
 			}
-
-			walk(absRoot, "", 0, nil)
-
-			// If `absRoot` itself is a subdirectory inside an enclosing Git repo (and had no `.git` inside it), resolve `rev-parse --show-toplevel`!
-			if len(localRepos) == 0 {
-				if topOut, tErr := runGit(sCtx, gitBin, absRoot, "rev-parse", "--show-toplevel"); tErr == nil {
-					topAbs := filepath.Clean(strings.TrimSpace(string(topOut)))
-					if topAbs != "" {
-						remote := readOriginRemoteFast(sCtx, gitBin, topAbs)
-						localRepos = append(localRepos, &gitv1.GitRepoItem{
-							Id:            makeRepoID(topAbs),
-							Name:          filepath.Base(topAbs),
-							Path:          topAbs,
-							Folder:        folderLabel,
-							Relative:      "",
-							Remote:        remote,
-							WorkspaceRoot: inp.WorkspaceRootId,
-						})
-					}
-				}
-			}
-
-			slices.SortFunc(localRepos, func(a, b *gitv1.GitRepoItem) int {
-				return strings.Compare(a.Relative, b.Relative)
-			})
-			results[i] = folderResult{order: i, name: folderLabel, repos: localRepos}
-		}(idx, f)
+		})
 	}
 	wg.Wait()
 
-	seenRepoIDs := make(map[string]bool)
-	for _, fr := range results {
-		if len(fr.repos) == 0 {
-			if fr.name != "" {
-				plainFolders = append(plainFolders, fr.name)
+	seen := make(map[string]bool)
+	for i, found := range perFolder {
+		if len(found) == 0 {
+			if labels[i] != "" {
+				plainFolders = append(plainFolders, labels[i])
 			}
 			continue
 		}
-		for _, rp := range fr.repos {
-			if !seenRepoIDs[rp.Id] {
-				seenRepoIDs[rp.Id] = true
-				repos = append(repos, rp)
+		for _, repo := range found {
+			id := makeRepoID(repo.path)
+			if seen[id] || len(repos) >= maxScanRepos {
+				continue
 			}
+			seen[id] = true
+			item := &gitv1.GitRepoItem{
+				Id:       id,
+				Name:     filepath.Base(repo.path),
+				Path:     repo.path,
+				Folder:   labels[i],
+				Relative: repo.relative,
+				Remote:   readOriginRemoteFast(ctx, gitBin, repo.path),
+			}
+			if repo.relative == "" {
+				item.WorkspaceRoot = folders[i].WorkspaceRootId
+			}
+			repos = append(repos, item)
 		}
 	}
 	return repos, plainFolders

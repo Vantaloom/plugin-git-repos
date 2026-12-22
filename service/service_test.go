@@ -294,47 +294,6 @@ func TestDepth3ScanPlainFoldersMergeConflictChaosAndSecurity(t *testing.T) {
 	}
 }
 
-func TestGitignoreSkipAndPersistentScanFileCache(t *testing.T) {
-	ctx := context.Background()
-	base := t.TempDir()
-	dataDir := t.TempDir()
-
-	wsRoot := filepath.Join(base, "vantaloom-ui")
-	ignoredRefRepo := filepath.Join(wsRoot, "references", "third-party-clone")
-	if err := os.MkdirAll(ignoredRefRepo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	gitExec(t, wsRoot, "init", "-b", "main")
-	gitExec(t, wsRoot, "remote", "add", "origin", "https://github.com/Vantaloom/Vantaloom.git")
-	_ = os.WriteFile(filepath.Join(wsRoot, ".gitignore"), []byte("/references/\n"), 0o644)
-	gitExec(t, ignoredRefRepo, "init", "-b", "main")
-
-	h1 := service.NewHandlerWithOptions(service.Options{DataDir: dataDir})
-	res1, err := h1.ScanGitRepos(ctx, connect.NewRequest(&gitv1.ScanGitReposRequest{
-		Folders: []*gitv1.GitFolderInput{{WorkspaceRootId: "ws-1", Name: "vantaloom-ui", Path: wsRoot}},
-	}))
-	if err != nil || len(res1.Msg.Repos) != 1 {
-		t.Fatalf("expected 1 repo (skipping .gitignore'd references/), got %+v err=%v", res1, err)
-	}
-
-	cacheFile := filepath.Join(dataDir, "config", "git-scan-cache.json")
-	if _, err := os.Stat(cacheFile); err != nil {
-		t.Fatalf("expected persistent git-scan-cache.json on disk: %v", err)
-	}
-
-	// Simulate fresh backend restart loading persistent file cache
-	h2 := service.NewHandlerWithOptions(service.Options{DataDir: dataDir})
-	t0 := time.Now()
-	res2, err := h2.ScanGitRepos(ctx, connect.NewRequest(&gitv1.ScanGitReposRequest{
-		Folders: []*gitv1.GitFolderInput{{WorkspaceRootId: "ws-1", Name: "vantaloom-ui", Path: wsRoot}},
-	}))
-	elapsed := time.Since(t0)
-	if err != nil || len(res2.Msg.Repos) != 1 || res2.Msg.Repos[0].Remote.GetSlug() != "Vantaloom/Vantaloom" {
-		t.Fatalf("expected persistent cache hit with remote metadata, got %+v err=%v", res2, err)
-	}
-	t.Logf("Persistent disk scan cache hit served in %v", elapsed)
-}
-
 func TestEmptyFoldersScanNoCwdLeakCancelledProbeAndArenaFailFast(t *testing.T) {
 	ctx := context.Background()
 	h := service.NewHandler("")

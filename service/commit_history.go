@@ -227,7 +227,7 @@ func (h *Handler) ensureCommitArena(ctx context.Context, tr *trackedRepo) (*Comm
 	// Stream `git log --all --topo-order -z` directly through an io.Pipe into `StreamParseGitLogToArena`
 	// with ZERO intermediate full-output buffer in memory!
 	pr, pw := io.Pipe()
-	cCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	cCtx, cancel := context.WithTimeout(ctx, gitTimeout)
 	defer cancel()
 
 	var stderr bytes.Buffer

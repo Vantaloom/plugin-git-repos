@@ -3,7 +3,6 @@ package service_test
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,26 +14,14 @@ import (
 )
 
 func TestGetGitWorkingDiffCapsOversizedDiffAsBinary(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
 	repo := t.TempDir()
-	runGit := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = repo
-		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
-		}
-	}
-	runGit("init")
+	gitExec(t, repo, "init")
 	bigFile := filepath.Join(repo, "big.txt")
 	if err := os.WriteFile(bigFile, []byte("initial\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	runGit("add", "big.txt")
-	runGit("commit", "-m", "init")
+	gitExec(t, repo, "add", "big.txt")
+	gitExec(t, repo, "commit", "-m", "init")
 
 	// Write > 2 MiB change so git diff exceeds maxDiffBytes.
 	line := strings.Repeat("x", 1023) + "\n"

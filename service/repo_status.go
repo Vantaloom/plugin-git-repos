@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,7 +15,6 @@ import (
 
 	gitv1 "vantaloom.dev/proto/gen/vantaloom/plugins/git_repos/v1"
 	"vantaloom.dev/proto/gen/vantaloom/plugins/git_repos/v1/git_reposv1connect"
-	"vantaloom.dev/sdk/go/config"
 	"vantaloom.dev/sdk/go/node"
 )
 
@@ -36,65 +34,16 @@ func (tr *trackedRepo) repoPath() string {
 	return ""
 }
 
-type scanCacheEntry struct {
-	atNs int64
-	resp *gitv1.ScanGitReposResponse
-}
-type scanCall struct {
-	done chan struct{}
-	resp *gitv1.ScanGitReposResponse
-}
-type persistedRemote struct {
-	Name string `json:"name"`
-	Host string `json:"host"`
-	Slug string `json:"slug"`
-	URL  string `json:"url"`
-}
-type persistedRepo struct {
-	ID       string           `json:"id"`
-	Name     string           `json:"name"`
-	Path     string           `json:"path"`
-	Relative string           `json:"relative,omitempty"`
-	Remote   *persistedRemote `json:"remote,omitempty"`
-}
-type persistedFolderScan struct {
-	Stamp       string          `json:"stamp"`
-	ScannedAtMs int64           `json:"scannedAtMs"`
-	Repos       []persistedRepo `json:"repos"`
-}
-type persistedScanStore struct {
-	Folders map[string]persistedFolderScan `json:"folders"`
-}
-
-func folderQuickStamp(absDir string) (string, bool) {
-	st, err := os.Stat(absDir)
-	if err != nil || !st.IsDir() {
-		return "", false
-	}
-	var giMtime, dotGitMtime int64
-	if giSt, gErr := os.Stat(filepath.Join(absDir, ".gitignore")); gErr == nil {
-		giMtime = giSt.ModTime().UnixNano()
-	}
-	if dgSt, dErr := os.Lstat(filepath.Join(absDir, ".git")); dErr == nil {
-		dotGitMtime = dgSt.ModTime().UnixNano()
-	}
-	return strconv.FormatInt(st.ModTime().UnixNano(), 36) + ":" + strconv.FormatInt(giMtime, 36) + ":" + strconv.FormatInt(dotGitMtime, 36), true
-}
-
 // Options configures `GitReposService`.
-type Options struct{ GitBin, DataDir, NodeID string }
+type Options struct{ GitBin, NodeID string }
 
 // Handler implements `git_reposv1connect.GitReposServiceHandler`.
 type Handler struct {
 	git_reposv1connect.UnimplementedGitReposServiceHandler
-	gitBin       string
-	nodeID       string
-	diskCache    *config.Store[persistedScanStore]
-	mu           sync.RWMutex
-	repos        map[string]*trackedRepo
-	scanMu       sync.Mutex
-	scanCache    map[string]scanCacheEntry
-	scanInflight map[string]*scanCall
+	gitBin string
+	nodeID string
+	mu     sync.RWMutex
+	repos  map[string]*trackedRepo
 }
 
 func NewHandler(_ string) *Handler { return NewHandlerWithOptions(Options{}) }
@@ -107,23 +56,11 @@ func NewHandlerWithOptions(opts Options) *Handler {
 	if gitBin == "" {
 		gitBin = "git"
 	}
-	var diskStore *config.Store[persistedScanStore]
-	if strings.TrimSpace(opts.DataDir) != "" {
-		if st, err := config.LoadStore(
-			filepath.Join(opts.DataDir, "config", "git-scan-cache.json"),
-			persistedScanStore{Folders: map[string]persistedFolderScan{}},
-		); err == nil {
-			diskStore = st
-		}
-	}
 	nID := strings.TrimSpace(opts.NodeID)
 	if nID == "" {
 		nID = node.LocalID
 	}
-	return &Handler{
-		gitBin: gitBin, nodeID: nID, diskCache: diskStore,
-		repos: make(map[string]*trackedRepo), scanCache: make(map[string]scanCacheEntry), scanInflight: make(map[string]*scanCall),
-	}
+	return &Handler{gitBin: gitBin, nodeID: nID, repos: make(map[string]*trackedRepo)}
 }
 
 func (h *Handler) effectiveNodeID() string {
@@ -175,66 +112,34 @@ func (h *Handler) ScanGitRepos(ctx context.Context, req *connect.Request[gitv1.S
 		}), nil
 	}
 
-	var keyBuf strings.Builder
-	for _, inp := range inputs {
-		keyBuf.WriteString(inp.WorkspaceRootId + ":" + inp.Path + ";")
+	type scanResult struct {
+		repos []*gitv1.GitRepoItem
+		plain []string
 	}
-	scanKey := keyBuf.String()
-
-	h.scanMu.Lock()
-	if !req.Msg.ForceRescan {
-		if cached, ok := h.scanCache[scanKey]; ok && time.Now().UnixNano()-cached.atNs < int64(2500*time.Millisecond) {
-			h.scanMu.Unlock()
-			return connect.NewResponse(cached.resp), nil
-		}
-		if inflight, ok := h.scanInflight[scanKey]; ok {
-			h.scanMu.Unlock()
-			select {
-			case <-inflight.done:
-				return connect.NewResponse(inflight.resp), nil
-			case <-ctx.Done():
-				return nil, connect.NewError(connect.CodeCanceled, ctx.Err())
-			}
-		}
+	sCtx, cancel := context.WithTimeout(ctx, gitTimeout)
+	defer cancel()
+	done := make(chan scanResult, 1)
+	go func() { // a dead network drive can hold a directory read for minutes, whatever the context says
+		repos, plain := scanFolders(sCtx, h.gitBin, inputs)
+		done <- scanResult{repos, plain}
+	}()
+	var res scanResult
+	select {
+	case res = <-done:
+	case <-sCtx.Done():
 	}
-	call := &scanCall{done: make(chan struct{})}
-	h.scanInflight[scanKey] = call
-	h.scanMu.Unlock()
-
-	finishCall := func(resp *gitv1.ScanGitReposResponse) (*connect.Response[gitv1.ScanGitReposResponse], error) {
-		nID := h.effectiveNodeID()
-		for _, rp := range resp.Repos {
-			if rp != nil {
-				rp.NodeId = nID
-			}
-		}
-		h.scanMu.Lock()
-		h.scanCache[scanKey] = scanCacheEntry{atNs: time.Now().UnixNano(), resp: resp}
-		call.resp = resp
-		delete(h.scanInflight, scanKey)
-		close(call.done)
-		h.scanMu.Unlock()
-		return connect.NewResponse(resp), nil
+	if err := sCtx.Err(); err != nil {
+		// What was found so far would pass for everything there is.
+		return nil, connect.NewError(gitConnectCode(err), fmt.Errorf("git-repos: scan not finished: %w", err))
 	}
 
-	if !req.Msg.ForceRescan && h.diskCache != nil {
-		if diskResp, hit := h.tryLoadFromDiskCache(inputs); hit {
-			h.registerScannedRepos(diskResp.Repos)
-			return finishCall(diskResp)
-		}
+	for _, rp := range res.repos {
+		rp.NodeId = h.effectiveNodeID()
 	}
-
-	repos, plain := scanFoldersDepth3(ctx, h.gitBin, inputs)
-	h.registerScannedRepos(repos)
-
-	nowMs := time.Now().UnixMilli()
-	built := &gitv1.ScanGitReposResponse{
-		State: gitv1.GitScanState_GIT_SCAN_STATE_READY, Repos: repos, PlainFolders: plain, ScannedAtUnixMs: nowMs,
-	}
-	if h.diskCache != nil {
-		h.saveToDiskCache(inputs, repos, nowMs)
-	}
-	return finishCall(built)
+	h.registerScannedRepos(res.repos)
+	return connect.NewResponse(&gitv1.ScanGitReposResponse{
+		State: gitv1.GitScanState_GIT_SCAN_STATE_READY, Repos: res.repos, PlainFolders: res.plain, ScannedAtUnixMs: time.Now().UnixMilli(),
+	}), nil
 }
 
 func (h *Handler) registerScannedRepos(repos []*gitv1.GitRepoItem) {
@@ -261,103 +166,6 @@ func resolveGitDirStrict(ctx context.Context, gitBin, repoPath string) (string, 
 		gd = filepath.Join(repoPath, gd)
 	}
 	return gd, nil
-}
-
-func (h *Handler) tryLoadFromDiskCache(inputs []*gitv1.GitFolderInput) (*gitv1.ScanGitReposResponse, bool) {
-	cur, _ := h.diskCache.Get()
-	if len(cur.Folders) == 0 {
-		return nil, false
-	}
-	var repos []*gitv1.GitRepoItem
-	var plain []string
-	seen := make(map[string]bool)
-	var latestMs int64
-
-	for _, inp := range inputs {
-		absRoot, err := filepath.Abs(strings.TrimSpace(inp.Path))
-		if err != nil {
-			return nil, false
-		}
-		stamp, exists := folderQuickStamp(absRoot)
-		entry, ok := cur.Folders[strings.ToLower(filepath.Clean(absRoot))]
-		if !exists || !ok || entry.Stamp != stamp {
-			return nil, false
-		}
-		latestMs = max(latestMs, entry.ScannedAtMs)
-		folderLabel := inp.Name
-		if folderLabel == "" {
-			folderLabel = filepath.Base(absRoot)
-		}
-		if len(entry.Repos) == 0 {
-			if folderLabel != "" {
-				plain = append(plain, folderLabel)
-			}
-			continue
-		}
-		for _, pr := range entry.Repos {
-			if _, sErr := os.Lstat(filepath.Join(pr.Path, ".git")); sErr != nil {
-				return nil, false
-			}
-			if seen[pr.ID] {
-				continue
-			}
-			seen[pr.ID] = true
-			var rem *gitv1.GitRemoteInfo
-			if pr.Remote != nil {
-				rem = &gitv1.GitRemoteInfo{Name: pr.Remote.Name, Host: pr.Remote.Host, Slug: pr.Remote.Slug, Url: pr.Remote.URL}
-			}
-			wsRoot := ""
-			if pr.Relative == "" {
-				wsRoot = inp.WorkspaceRootId
-			}
-			repos = append(repos, &gitv1.GitRepoItem{
-				Id: pr.ID, Name: pr.Name, Path: pr.Path, Folder: folderLabel,
-				Relative: pr.Relative, Remote: rem, WorkspaceRoot: wsRoot,
-			})
-		}
-	}
-	return &gitv1.ScanGitReposResponse{
-		State: gitv1.GitScanState_GIT_SCAN_STATE_READY, Repos: repos, PlainFolders: plain, ScannedAtUnixMs: latestMs,
-	}, true
-}
-
-func (h *Handler) saveToDiskCache(inputs []*gitv1.GitFolderInput, repos []*gitv1.GitRepoItem, nowMs int64) {
-	updates := make(map[string]persistedFolderScan, len(inputs))
-	for _, inp := range inputs {
-		absRoot, err := filepath.Abs(strings.TrimSpace(inp.Path))
-		stamp, exists := folderQuickStamp(absRoot)
-		if err != nil || !exists {
-			continue
-		}
-		folderLabel := inp.Name
-		if folderLabel == "" {
-			folderLabel = filepath.Base(absRoot)
-		}
-		var list []persistedRepo
-		for _, rp := range repos {
-			if rp.Folder != folderLabel && !strings.HasPrefix(strings.ToLower(rp.Path), strings.ToLower(absRoot)) {
-				continue
-			}
-			var rem *persistedRemote
-			if rp.Remote != nil {
-				rem = &persistedRemote{Name: rp.Remote.Name, Host: rp.Remote.Host, Slug: rp.Remote.Slug, URL: rp.Remote.Url}
-			}
-			list = append(list, persistedRepo{ID: rp.Id, Name: rp.Name, Path: rp.Path, Relative: rp.Relative, Remote: rem})
-		}
-		updates[strings.ToLower(filepath.Clean(absRoot))] = persistedFolderScan{Stamp: stamp, ScannedAtMs: nowMs, Repos: list}
-	}
-	if len(updates) == 0 {
-		return
-	}
-	_, _, _ = h.diskCache.Update(0, func(s persistedScanStore) (persistedScanStore, error) {
-		if s.Folders == nil {
-			s.Folders = make(map[string]persistedFolderScan, len(updates))
-		}
-		for k, v := range updates {
-			s.Folders[k] = v
-		}
-		return s, nil
-	})
 }
 
 func (h *Handler) GetGitStatus(ctx context.Context, req *connect.Request[gitv1.GetGitStatusRequest]) (*connect.Response[gitv1.GetGitStatusResponse], error) {

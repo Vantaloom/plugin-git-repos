@@ -139,6 +139,7 @@ func StreamParseGitLogToArena(r io.Reader, headSig string, capacityHint int) (*C
 		if len(rec) == 0 {
 			return
 		}
+		rec = validUTF8(rec)
 		var fields [9][]byte
 		fieldIdx := 0
 		start := 0

@@ -12,10 +12,7 @@ import (
 
 func main() {
 	plugin.Run("builtin.git-repos", func(env plugin.RuntimeEnv, _ *plugin.Scope, mux *http.ServeMux) error {
-		svc := service.NewHandlerWithOptions(service.Options{
-			DataDir: env.DataDir,
-			NodeID:  env.EffectiveNodeID(),
-		})
+		svc := service.NewHandlerWithOptions(service.Options{NodeID: env.EffectiveNodeID()})
 		path, h := git_reposv1connect.NewGitReposServiceHandler(svc, transport.DefaultHandlerOptions()...)
 		mux.Handle(path, h)
 		return nil

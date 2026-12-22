@@ -37,23 +37,24 @@ func isSafeRef(ref string) bool {
 	return true
 }
 
-func cleanRepoRelPath(repoAbs, relPath string) (string, error) {
-	if strings.IndexByte(relPath, 0) >= 0 {
+// cleanRepoRelPath turns the path a client asks for into a slash path relative to the repository. An absolute path is
+// accepted when it lies inside the repository.
+func cleanRepoRelPath(repoAbs, path string) (string, error) {
+	if strings.IndexByte(path, 0) >= 0 {
 		return "", ErrPathEscape
 	}
-	slash := strings.Trim(strings.ReplaceAll(relPath, `\`, "/"), "/")
-	if slash == "" {
-		return "", ErrPathEscape
+	if filepath.IsAbs(path) || filepath.VolumeName(path) != "" {
+		rel, err := filepath.Rel(repoAbs, path)
+		if err != nil {
+			return "", ErrPathEscape
+		}
+		path = rel // `..` when it lies outside
 	}
+	slash := strings.Trim(strings.ReplaceAll(path, `\`, "/"), "/")
 	for _, seg := range strings.Split(slash, "/") {
 		if seg == "" || seg == "." || seg == ".." {
 			return "", ErrPathEscape
 		}
-	}
-	full := filepath.Clean(filepath.Join(repoAbs, filepath.FromSlash(slash)))
-	rel, err := filepath.Rel(repoAbs, full)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", ErrPathEscape
 	}
 	return slash, nil
 }
@@ -322,7 +323,7 @@ func (h *Handler) GetGitWorkingDiff(ctx context.Context, req *connect.Request[gi
 	if bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0 {
 		return connect.NewResponse(&gitv1.GetGitWorkingDiffResponse{Exists: true, Binary: true}), nil
 	}
-	norm, lineCount := arena.NormalizeLF(string(data))
+	norm, lineCount := arena.NormalizeLF(string(validUTF8(data)))
 	var b strings.Builder
 	b.WriteString("--- /dev/null\n+++ b/" + cleanRel + "\n@@ -0,0 +1," + strconv.FormatUint(uint64(lineCount), 10) + " @@\n")
 	for _, ln := range strings.Split(strings.TrimSuffix(norm, "\n"), "\n") {
